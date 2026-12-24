@@ -121,6 +121,9 @@ jobs:
             -e KPROBES -e EXT4_FS -e OVERLAY_FS -e KALLSYMS -e KALLSYMS_ALL \
             -e KSU -e KSU_SUSFS \
             -d KSU_HOOK_TRACEPOINT -e KSU_HOOK_SUSFS_INLINE
+          scripts/config --file out/.config \
+          --set-str LOCALVERSION "yukiprjkt" \
+          -d LOCALVERSION_AUTO
           make $MK olddefconfig
 
           for c in CONFIG_KSU CONFIG_KSU_SUSFS CONFIG_KSU_HOOK_SUSFS_INLINE; do
