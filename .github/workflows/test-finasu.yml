@@ -1,0 +1,184 @@
+name: Build Asanagi Kernel - Redmi K20 (davinci)
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_branch:
+        description: 'Branch kernel sm6150'
+        required: true
+        default: 'thirteen'
+      finasu_setup_url:
+        description: 'URL raw setup.sh FinaSU'
+        required: true
+        default: 'https://raw.githubusercontent.com/Finallly/FinaSU/main/kernel/setup.sh'
+      enable_susfs:
+        description: 'Aktifkan patch SUSFS (kernel-4.14)'
+        type: boolean
+        default: true
+
+env:
+  KERNEL_NAME: asanagi
+  KERNEL_REPO: https://github.com/PixelExperience-Devices/kernel_xiaomi_sm6150.git
+  SUSFS_REPO: https://gitlab.com/simonpunk/susfs4ksu.git
+  SUSFS_BRANCH: kernel-4.14
+  ANYKERNEL_REPO: https://github.com/osm0sis/AnyKernel3.git
+
+jobs:
+  build-kernel:
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Bersihkan Disk Runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          df -h
+
+      - name: Install Dependensi Build
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            bc bison build-essential ccache curl flex git \
+            libssl-dev libelf-dev python3 python-is-python3 \
+            zip unzip wget zstd lz4 device-tree-compiler jq
+
+      - name: Clone Kernel Source (PE 13 sm6150)
+        run: |
+          git clone --depth=1 -b "${{ github.event.inputs.kernel_branch || 'thirteen' }}" \
+            "$KERNEL_REPO" kernel
+
+      - name: Download ZyC Clang Toolchain
+        run: |
+          mkdir -p "$HOME/clang"
+          CLANG_URL=$(curl -s https://api.github.com/repos/ZyCromerZ/Clang/releases/latest \
+            | jq -r '.assets[] | select(.name | endswith(".tar.gz")) | .browser_download_url' \
+            | head -n 1)
+          echo "Downloading: $CLANG_URL"
+          wget -q "$CLANG_URL" -O clang.tar.gz
+          tar -xzf clang.tar.gz -C "$HOME/clang"
+          rm -f clang.tar.gz
+
+      - name: Integrasi FinaSU
+        working-directory: kernel
+        run: |
+          SETUP_URL="${{ github.event.inputs.finasu_setup_url || 'https://raw.githubusercontent.com/Finallly/FinaSU/main/kernel/setup.sh' }}"
+          curl -LSs "$SETUP_URL" | bash -
+
+      - name: Integrasi SUSFS (kernel-4.14)
+        if: ${{ github.event.inputs.enable_susfs != 'false' }}
+        working-directory: kernel
+        run: |
+          git clone --depth=1 -b "$SUSFS_BRANCH" "$SUSFS_REPO" ../susfs4ksu
+
+          # Salin file core SUSFS ke tree kernel
+          cp -r ../susfs4ksu/kernel_patches/fs/* fs/
+          cp -r ../susfs4ksu/kernel_patches/include/linux/* include/linux/
+
+          # Terapkan patch kernel 4.14
+          patch -p1 --fuzz=3 < ../susfs4ksu/kernel_patches/50_add_susfs_in_kernel-4.14.patch || {
+            echo "::warning::Terdapat hunk patch SUSFS yang gagal diterapkan otomatis. Cek file .rej:"
+            find . -name "*.rej" -exec head -n 30 {} +
+            exit 1
+          }
+
+          # Terapkan patch SUSFS ke sisi KernelSU/FinaSU jika belum built-in
+          if [ -d "KernelSU" ] && ! grep -q "KSU_SUSFS" KernelSU/kernel/Kconfig 2>/dev/null; then
+            if [ -f "../susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch" ]; then
+              cd KernelSU
+              patch -p1 --fuzz=3 < ../../susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch || true
+              cd ..
+            fi
+          fi
+
+      - name: Konfigurasi Defconfig (davinci + asanagi + FinaSU + SUSFS)
+        working-directory: kernel
+        run: |
+          export PATH="$HOME/clang/bin:$PATH"
+          export ARCH=arm64
+          export SUBARCH=arm64
+
+          if [ -f "arch/arm64/configs/vendor/davinci.config" ]; then
+            DAVINCI_CFG="vendor/davinci.config"
+          else
+            DAVINCI_CFG="vendor/xiaomi/davinci.config"
+          fi
+
+          make O=out ARCH=arm64 vendor/sdmsteppe-perf_defconfig "$DAVINCI_CFG"
+
+          # Set nama kernel (LOCALVERSION) & matikan suffix -dirty/-githash
+          ./scripts/config --file out/.config \
+            --set-str CONFIG_LOCALVERSION "-${KERNEL_NAME}" \
+            -d CONFIG_LOCALVERSION_AUTO
+
+          # Aktifkan KSU & Kprobes (hapus baris KPROBES jika FinaSU memakai manual hook)
+          ./scripts/config --file out/.config \
+            -e CONFIG_KSU \
+            -e CONFIG_KPROBES \
+            -e CONFIG_HAVE_KPROBES \
+            -e CONFIG_KPROBE_EVENTS
+
+          # Aktifkan fitur-fitur SUSFS
+          if [ "${{ github.event.inputs.enable_susfs }}" != "false" ]; then
+            ./scripts/config --file out/.config \
+              -e CONFIG_KSU_SUSFS \
+              -e CONFIG_KSU_SUSFS_SUS_PATH \
+              -e CONFIG_KSU_SUSFS_SUS_MOUNT \
+              -e CONFIG_KSU_SUSFS_AUTO_ADD_SUS_KSU_DEFAULT_MOUNT \
+              -e CONFIG_KSU_SUSFS_AUTO_ADD_SUS_BIND_MOUNT \
+              -e CONFIG_KSU_SUSFS_SUS_KSTAT \
+              -e CONFIG_KSU_SUSFS_SUS_OVERLAYFS \
+              -e CONFIG_KSU_SUSFS_TRY_UMOUNT \
+              -e CONFIG_KSU_SUSFS_AUTO_ADD_TRY_UMOUNT_FOR_BIND_MOUNT \
+              -e CONFIG_KSU_SUSFS_SPOOF_UNAME \
+              -e CONFIG_KSU_SUSFS_ENABLE_LOG \
+              -e CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS \
+              -e CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG \
+              -e CONFIG_KSU_SUSFS_OPEN_REDIRECT
+          fi
+
+          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
+
+      - name: Compile Kernel
+        working-directory: kernel
+        run: |
+          export PATH="$HOME/clang/bin:$PATH"
+          export ARCH=arm64
+          export SUBARCH=arm64
+
+          make -j$(nproc --all) O=out ARCH=arm64 \
+            CC=clang \
+            LLVM=1 \
+            LLVM_IAS=1 \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+
+      - name: Package dengan AnyKernel3
+        run: |
+          git clone --depth=1 "$ANYKERNEL_REPO" AnyKernel3
+          rm -rf AnyKernel3/.git
+
+          # Sesuaikan banner & konfigurasi AnyKernel3 untuk Redmi K20 (davinci)
+          sed -i "s/kernel.string=.*/kernel.string=${KERNEL_NAME} Kernel - Redmi K20 (davinci)/g" AnyKernel3/anykernel.sh
+          sed -i 's/do.devicecheck=1/do.devicecheck=1/g' AnyKernel3/anykernel.sh
+          sed -i 's/device.name1=.*/device.name1=davinci/g' AnyKernel3/anykernel.sh
+          sed -i 's/device.name2=.*/device.name2=davinciin/g' AnyKernel3/anykernel.sh
+          sed -i 's|BLOCK=.*|BLOCK=/dev/block/bootdevice/by-name/boot;|g' AnyKernel3/anykernel.sh
+          sed -i 's/IS_SLOT_DEVICE=1;/IS_SLOT_DEVICE=0;/g' AnyKernel3/anykernel.sh
+
+          # Salin Image.gz, dtbo.img, dan gabungkan dtb untuk PE 13
+          cp kernel/out/arch/arm64/boot/Image.gz AnyKernel3/
+          [ -f kernel/out/arch/arm64/boot/dtbo.img ] && cp kernel/out/arch/arm64/boot/dtbo.img AnyKernel3/
+          if ls kernel/out/arch/arm64/boot/dts/qcom/*.dtb 1> /dev/null 2>&1; then
+            cat kernel/out/arch/arm64/boot/dts/qcom/*.dtb > AnyKernel3/dtb
+          fi
+
+          BUILD_DATE=$(date +'%Y%m%d-%H%M')
+          ZIP_NAME="${KERNEL_NAME}-davinci-PE13-FinaSU-SUSFS-${BUILD_DATE}.zip"
+          cd AnyKernel3 && zip -r9 "../${ZIP_NAME}" * -x .git README.md *placeholder
+          echo "ZIP_NAME=${ZIP_NAME}" >> "$GITHUB_ENV"
+
+      - name: Upload Hasil Build (.zip)
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ZIP_NAME }}
+          path: ${{ env.ZIP_NAME }}
+          retention-days: 7
