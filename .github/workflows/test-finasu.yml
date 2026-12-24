@@ -7,10 +7,10 @@ on:
         description: 'Branch kernel sm6150'
         required: true
         default: 'thirteen'
-      finasu_setup_url:
-        description: 'URL raw setup.sh FinaSU'
+      finasu_branch:
+        description: 'Branch/Tag FinaSU (LyraVoid/FinaSU)'
         required: true
-        default: 'https://raw.githubusercontent.com/Finallly/FinaSU/main/kernel/setup.sh'
+        default: 'master'
       enable_susfs:
         description: 'Aktifkan patch SUSFS (kernel-4.14)'
         type: boolean
@@ -19,6 +19,7 @@ on:
 env:
   KERNEL_NAME: asanagi
   KERNEL_REPO: https://github.com/PixelExperience-Devices/kernel_xiaomi_sm6150.git
+  FINASU_REPO: https://github.com/LyraVoid/FinaSU.git
   SUSFS_REPO: https://gitlab.com/simonpunk/susfs4ksu.git
   SUSFS_BRANCH: kernel-4.14
   ANYKERNEL_REPO: https://github.com/osm0sis/AnyKernel3.git
@@ -57,11 +58,14 @@ jobs:
           tar -xzf clang.tar.gz -C "$HOME/clang"
           rm -f clang.tar.gz
 
-      - name: Integrasi FinaSU
-        working-directory: kernel
+      - name: Integrasi FinaSU (LyraVoid/FinaSU)
         run: |
-          SETUP_URL="${{ github.event.inputs.finasu_setup_url || 'https://raw.githubusercontent.com/Finallly/FinaSU/main/kernel/setup.sh' }}"
-          curl -LSs "$SETUP_URL" | bash -
+          git clone --depth=1 -b "${{ github.event.inputs.finasu_branch || 'master' }}" \
+            "$FINASU_REPO" FinaSU
+          FINASU_DIR="$(realpath FinaSU)"
+
+          cd kernel
+          bash "$FINASU_DIR/kernel/setup.sh" --dir "$FINASU_DIR"
 
       - name: Integrasi SUSFS (kernel-4.14)
         if: ${{ github.event.inputs.enable_susfs != 'false' }}
@@ -79,15 +83,6 @@ jobs:
             find . -name "*.rej" -exec head -n 30 {} +
             exit 1
           }
-
-          # Terapkan patch SUSFS ke sisi KernelSU/FinaSU jika belum built-in
-          if [ -d "KernelSU" ] && ! grep -q "KSU_SUSFS" KernelSU/kernel/Kconfig 2>/dev/null; then
-            if [ -f "../susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch" ]; then
-              cd KernelSU
-              patch -p1 --fuzz=3 < ../../susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch || true
-              cd ..
-            fi
-          fi
 
       - name: Konfigurasi Defconfig (davinci + asanagi + FinaSU + SUSFS)
         working-directory: kernel
@@ -109,7 +104,7 @@ jobs:
             --set-str CONFIG_LOCALVERSION "-${KERNEL_NAME}" \
             -d CONFIG_LOCALVERSION_AUTO
 
-          # Aktifkan KSU & Kprobes (hapus baris KPROBES jika FinaSU memakai manual hook)
+          # Aktifkan KSU + Tracepoint (Kprobes)
           ./scripts/config --file out/.config \
             -e CONFIG_KSU \
             -e CONFIG_KPROBES \
@@ -136,6 +131,9 @@ jobs:
           fi
 
           make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
+
+          # Verifikasi config KSU & SUSFS aktif
+          grep -E "CONFIG_KSU=|CONFIG_KSU_SUSFS=|CONFIG_LOCALVERSION=" out/.config
 
       - name: Compile Kernel
         working-directory: kernel
