@@ -1,0 +1,39 @@
+name: 1 - Ganti KernelSU
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  ganti:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: hos-ksu-rev2
+          fetch-depth: 400
+
+      - name: Lepas KernelSU lama, pasang yang baru
+        run: |
+          set -euo pipefail
+          KSU_REF=f8875f53
+          git config user.name "github-actions"
+          git config user.email "github-actions@users.noreply.github.com"
+          git switch -c finasu
+
+          # KernelSU + SUSFS 1.5.9, lalu hook KernelSU lama
+          git revert --no-edit e66f2e1adf..c94cac1aba
+          git revert --no-edit fe8cc4f697 a8103cffb8 31bfe02d4a
+
+          curl -fLSs "https://raw.githubusercontent.com/zelsta7/KernelSU-manip/$KSU_REF/kernel/setup.sh" -o /tmp/setup.sh
+          sh /tmp/setup.sh "$KSU_REF"
+
+          # Simpan source driver sebagai file biasa (bukan submodule)
+          rm -rf KernelSU/.git
+
+          printf 'CONFIG_KSU=y\nCONFIG_KSU_TAMPER_SYSCALL_TABLE=y\n' >> arch/arm64/configs/vendor/davinci_perf_defconfig
+
+          git add drivers arch KernelSU/kernel KernelSU/uapi KernelSU/LICENSE
+          git commit -m "Ganti KernelSU: KernelSU-manip $KSU_REF (manager FinaSU)"
+          git push origin finasu
