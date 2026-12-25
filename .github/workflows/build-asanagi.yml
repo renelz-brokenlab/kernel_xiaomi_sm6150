@@ -1,0 +1,101 @@
+name: Build Asanagi (davinci + FinaSU)
+
+on:
+  workflow_dispatch:
+
+env:
+  KERNEL_NAME: asanagi
+  KSU_REF: f8875f53   # zelsta7/KernelSU-manip, mendukung manager FinaSU
+  CLANG_REPO: https://github.com/LineageOS/android_prebuilts_clang_kernel_linux-x86_clang-r416183b
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install dependensi
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison flex libssl-dev libelf-dev cpio zip python3 \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
+
+      - name: Download clang
+        run: git clone --depth=1 "$CLANG_REPO" "$RUNNER_TEMP/clang"
+
+      - name: Tambah FinaSU (driver KernelSU-manip)
+        run: |
+          rm -rf KernelSU drivers/kernelsu
+          git clone https://github.com/zelsta7/KernelSU-manip KernelSU
+          git -C KernelSU checkout "$KSU_REF"
+          sh KernelSU/kernel/setup.sh "$KSU_REF"
+
+      - name: Konfigurasi
+        run: |
+          echo "$RUNNER_TEMP/clang/bin" >> "$GITHUB_PATH"
+          export PATH="$RUNNER_TEMP/clang/bin:$PATH"
+          MK="O=out ARCH=arm64 CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi-"
+          echo "MK=$MK" >> "$GITHUB_ENV"
+
+          touch .scmversion   # cegah akhiran "+" di nama kernel
+          make $MK vendor/sdmsteppe-perf_defconfig vendor/davinci.config
+          scripts/config --file out/.config \
+            --set-str LOCALVERSION "-$KERNEL_NAME" -d LOCALVERSION_AUTO \
+            -e KSU -e KSU_TAMPER_SYSCALL_TABLE -e OVERLAY_FS -e KALLSYMS -e KALLSYMS_ALL
+          make $MK olddefconfig
+          grep -q '^CONFIG_KSU=y' out/.config
+          grep -q '^CONFIG_KSU_TAMPER_SYSCALL_TABLE=y' out/.config
+
+      - name: Build
+        run: |
+          set -o pipefail
+          # flask.h harus dibuat dulu sebelum driver KSU dicompile
+          make $MK security/selinux/ 2>&1 | tee build.log
+          make -j"$(nproc)" $MK 2>&1 | tee -a build.log
+          echo "Versi kernel: $(cat out/include/config/kernel.release)"
+
+      - name: Bungkus AnyKernel3
+        run: |
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3 ak3
+          rm -rf ak3/.git ak3/.github ak3/README.md
+          B=out/arch/arm64/boot
+          if [ -f $B/Image.gz-dtb ]; then
+            cp $B/Image.gz-dtb ak3/
+          else
+            cp $B/Image.gz ak3/
+            find $B/dts -name '*.dtb' | sort | xargs -r cat > ak3/dtb
+            [ -s ak3/dtb ] || rm ak3/dtb
+          fi
+          cat > ak3/anykernel.sh <<'AK'
+          ### AnyKernel3
+          properties() { '
+          kernel.string=Asanagi Kernel + FinaSU
+          do.devicecheck=1
+          do.modules=0
+          do.cleanup=1
+          device.name1=davinci
+          device.name2=davinciin
+          '; }
+          BLOCK=/dev/block/bootdevice/by-name/boot;
+          IS_SLOT_DEVICE=0;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
+          . tools/ak3-core.sh;
+          split_boot;
+          flash_boot;
+          AK
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: asanagi-davinci-FinaSU-${{ github.run_number }}
+          path: ak3/*
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore
